@@ -1,6 +1,6 @@
 ---
 name: arend-perf
-description: Finding and fixing slow Arend typechecking — measuring per-definition times, isolating the expensive step, recognising when the elaborator is normalizing a large term behind your back, and the fixes that work (opaque `\sfunc` + eval lemma at the right layer, named abbreviations, explicit `=` types, `\lemma` for propositions). Use when a definition or module takes seconds to minutes to check, when `--show-times` lists a definition above ~1s, or before writing a long equational chain over terms built from big definitions.
+description: Finding and fixing slow Arend typechecking — measuring per-definition times, isolating the expensive step, identifying the cause of a hang from its symptom (missing levels, spelling differences nested in composites, partial upstream caches, WHNF'd implicits, hidden inference errors), recognising when the elaborator is normalizing a large term behind your back, and the fixes that work (opaque `\sfunc` + eval lemma at the right layer, named abbreviations, explicit `=` types, `\lemma` for propositions). Use when a definition or module takes seconds to minutes to check, when `--show-times` lists a definition above ~1s, or before writing a long equational chain over terms built from big definitions.
 user-invocable: true
 ---
 
@@ -36,6 +36,22 @@ look fast when it isn't:
   ```bash
   grep -rl "import Path.To.A" src     # then rm the matching bin/**/*.arc
   ```
+- **Caches that are partial.** A module with open goals (`{?}`) can be persisted without some of
+  its definitions. The sign: `--show-times` on *your* module lists definitions from an upstream
+  module, on every run. Those are rechecked from source each time. Worse, any cached definition
+  whose *body* calls one of them may hang when merely referenced (§2a, cause C). Serializing your
+  own module then produces `Cannot load binary cache for module '<yours>' during definition body
+  loading … Definition <Upstream>:<def> is not loaded` in its importers.
+- **A run killed by `timeout` while serializing** can leave a broken `.arc`. Trust only results
+  from a run that finished, and after a kill prefer a cold `-r --serialize` of the affected cone.
+- **Filtered output hides errors.** Name-resolution errors ("Cannot resolve reference") are printed
+  *before* the `--- Typechecking` line. A filter that keeps only what follows that line shows a clean
+  run, and the definitions that depend on the unresolved name are silently skipped. With
+  `--serialize`, check for `1 skipped (had errors)` in the `Persisted` line.
+- **Scratch modules with too few imports.** A scratch module that imports only the module under
+  test can fail to load caches of modules outside its import cone ("Cannot load binary cache for
+  module …"). It then rechecks them from source and the timings are not comparable. Give scratch
+  modules the same import header as the real consumer.
 
 ## 2. Isolate the expensive step
 
@@ -54,10 +70,39 @@ look fast when it isn't:
    - Replace the step by `idp` on `X = X`.
    Whichever replacement makes it fast names the culprit. If `idp : X = X` is slow while `idp : Y = Y`
    for a subterm `Y` of `X` is fast, the cost is in what `X`'s head unfolds to.
-4. **Print the elaborated term:** `arend <Module> -p <Module>:<Def>`. Implicit arguments that show up
-   *normalized* tell you the elaborator computed a type by unfolding. Examples are `\Sigma (f : E -> E) (f base = base)` where
+4. **Print the elaborated term:** `arend <Module> -p <Module>:<Def>`. It prints only definitions
+   checked in this run, not ones loaded from a cache. Level variables such as `f.{?p1}` mean a
+   missing `.{u}` (§2a, cause A). Implicit arguments that show up *normalized* tell you the
+   elaborator computed a type by unfolding. Examples are `\Sigma (f : E -> E) (f base = base)` where
    you wrote `X ->* Y`, or `LinearMap {…} { | func => \lam x => BigSum … }` where the declared type was
    `AddGroupHom (ZFree g) (ZFree h)`.
+
+5. **Bisect a hang by stubbing, never by waiting.** Run with `timeout` and stop the run as soon as it
+   overruns the time it should take. Then:
+   - Replace the body by `{?}`. If the run is now fast, the statement is fine and the body pays.
+     If not, the statement itself is slow, usually a composite whose implicit arguments cannot be
+     matched.
+   - Replace one argument at a time by `{?}`. An argument whose replacement makes the run fast is the
+     one whose type is compared expensively.
+   - To set a term aside without deleting it, use a block comment `{- … -}`. A second `\where` on the
+     same definition does not parse.
+   - Pull a suspect subterm into its own typed definition, `\func s … : <the type you expect> =>
+     <subterm>`. Keep the statement and body checks separate.
+   - Run independent probes as separate scratch modules in parallel.
+
+For a quick look at where a hung run is, take a stack dump with the JDK tools (`jps`/`jstack` live
+in the JDK's `bin`, which is often not on `PATH`):
+```bash
+jps -l | grep <cli.jar>          # PID of the running CLI; kill only that PID, never all java
+jstack <PID> > js.txt
+awk '/"main"/,/^$/' js.txt | grep "at org.arend" | sed 's/^\s*at //; s/(.*//' | uniq -c
+```
+Read the frames bottom-up. `DefinitionTypechecker.typecheckFunctionBody → CheckTypeVisitor.visitApp
+→ checkResult → CompareVisitor…` means an argument or the body is being compared against an expected
+type. `CompareVisitor.visitTuple`/`visitLam`/`visitPath`/`visitAt` deep in the stack means that both
+sides have been unfolded into pairs, lambdas and paths. Pointed maps compare as `(map, pointedness
+path)` pairs once `∘*` is unfolded, which tells you that a composite's *head comparison failed*. Look
+for why (§2a), not for a faster proof.
 
 If you have to look inside the compiler, use Java Flight Recorder:
 `java -XX:FlightRecorderOptions:stackdepth=4096 -XX:StartFlightRecording=filename=rec.jfr,settings=profile -jar <cli.jar> …`,
@@ -65,6 +110,70 @@ then `jfr print --events jdk.ExecutionSample --stack-depth 4096 rec.jfr`. The de
 (64) cuts off the typechecker frames because normalization recurses deeply. Look for
 `CompareVisitor.normalizedCompare` under `CheckTypeVisitor.checkResult`. Breakpoints in `jdb` are
 not worth it, because prelude checks hit the same methods first.
+
+## 2a. Identify the cause from the symptom
+
+Most hangs come from a handful of causes, and a cheap probe tells them apart. Run the probes in this
+order: each one rules out a cause that would make the later ones misleading.
+
+| Symptom | Probe | Cause |
+|---|---|---|
+| Everything downstream is slow; `--show-times` lists upstream definitions | read the raw output for `not loaded` / `Cannot load binary cache` | broken or partial cache (§1) |
+| A verbatim restatement hangs: `\func t … : <L's exact type> => L …` | `-p` the restatement and look for `.{?p}` levels; add `.{u}` everywhere | **A**: a call without `.{u}`, in the statement *or the call* |
+| Fast with a variable, slow with the concrete term | replace the concrete map by a parameter of the same type | **B**: a spelling difference nested inside a composite |
+| A lemma is slow only when *used*, even untyped: `\func t (x : T) => L x` hangs | re-prove `L` verbatim in the scratch module and use the copy | **C**: the cached `L` calls a definition missing from an upstream cache |
+| Fast statement, slow body that is a chain `p *> q *> r` | type each segment as its own definition | **D**: an inferred middle point or implicit, stored in WHNF |
+| Fast but **erroring** after a fix: `Cannot solve equation`, `Cannot infer parameter …` | read the first error in full | **E**: implicit inference across convertible spellings; the error was hidden by the hang |
+
+**A. Missing levels.** This is the most frequent cause and the cheapest to check. If two
+occurrences of the same source text carry different level variables, the cheap structural
+comparison fails and both sides are normalized. That holds even when the text is identical. Write
+`.{u}` on every call of a level-polymorphic definition:
+- in the statement and in the body;
+- in calls to your *own* where-lemmas (`helper.{u} x y`, not `helper x y`);
+- inside the signatures of generic lemmas: `{F : Smash.{u} A B ->* T}`, not `Smash A B`, when the
+  callers annotate.
+
+A definition that takes no level arguments rejects `.{u}` with "Too many level arguments". That is a
+quick way to learn which ones to leave bare. When a probe with every call annotated is fast and the
+original is slow, you have found it. Fix levels first, because the other probes give misleading
+results while levels are inferred.
+
+**B. Spelling differences nested in a composite.** An abbreviation `\func Abbr x => Body x` vs. its
+body, or a record-field projection `(mk x).f` vs. the value it reduces to, is cheap to compare on its
+own (`idp : Abbr x = Body x` takes milliseconds). Nested inside an implicit argument of a composite
+`g ∘* f` whose other arguments are *concrete* expensive terms, it is not. When the head comparison
+fails, the composite unfolds and the concrete terms are compared by normalization. Probes:
+- the same comparison with the concrete outer map replaced by a variable. Fast means it is this cause.
+- `idp` on each piece separately. All fast while the whole is slow confirms it.
+
+Fixes:
+- Do the spelling change **once, over variables.** Write a generic wrapper lemma that takes the outer
+  maps `F G` as variables, states its hypothesis in the caller's spelling, and passes it on to the
+  lemma written in the other spelling. Instantiate the wrapper with the concrete maps.
+- Or state everything in one spelling. Pick the one used by the definitions you cannot change.
+
+**C. A cached definition that depends on a partial upstream cache.** If an upstream module with goals
+was persisted without definition `X`, a cached lemma `L` whose proof calls `X` can hang when you so
+much as mention `L`. A typed copy of `L` in your own module is instant. Probe: a minimal module with
+`\func t (x : T) => L x` (no type, nothing else). Fix: re-prove the step locally from the upstream
+lemma `X` itself, and note that `L` can be used again once the upstream module is complete.
+
+**D. Inferred implicits in chains.** Solutions of implicit arguments are stored in WHNF. A middle
+point of `*>`, or the implicit `F`/`G` of a lemma inferred from the expected type, can therefore
+arrive *unfolded*, and the next comparison against the original spelling normalizes. Probe: give the
+implicit explicitly (`lemma {F} {G} …`) or type the segment as its own definition. Fix: explicit
+implicits, or a generic lemma over variables that does the chaining (`inv e1 *> q *> e2` proved once).
+This mattered less than levels: check A first.
+
+**E. Hidden inference errors.** Once a hang is fixed, the same term can fail quickly with
+`Cannot solve equation  1st: <map …>  2nd: base` or `Cannot infer parameter 'x'`. That happens when
+one implicit (a pointed type, say) has to agree with two convertible but differently headed types.
+For example, one hypothesis mentions a type through a named abbreviation, and another mentions it
+through a map whose declared codomain is the abbreviation's body. The unifier does not unfold to
+make them agree. Fix: pass every implicit of the generic lemma
+explicitly, the pointed types first and then the maps, each in the spelling used by the hypotheses
+you pass.
 
 ## 3. What is actually happening
 
@@ -220,6 +329,16 @@ inferred from partially normalized forms of the goal and the argument's type no 
 - Binding the term with `\let` first.
 - Explicit universe levels, when the terms had no level arguments that differed. Check `-p`
   before suspecting levels. Where levels *are* inferred, they matter a lot (4.6).
+- Explicit `.{u}` on *some* calls only, such as the new call sites and not the definitions they
+  use. Mixing annotated and inferred levels made one case slower than leaving all of them inferred.
+  Annotate consistently (§2a A).
+- Making a composite opaque (`\sfunc` + `\peval`) when the real cause was a missing level or a
+  partial upstream cache: the `\peval` step was fast, but the next junction still hung.
+- Writing out the middle points of a chain, or chaining through a generic `inv e1 *> q *> e2`
+  lemma, while the cause was a missing `.{u}` on a call in the same expression.
+- Making a definition with an expensive body an `\sfunc` *and* proving its computation rule by
+  `\peval`. That ran out of memory on a cold build. Keep such a definition a `\func` and make the
+  layers above it opaque instead.
 - Making the structure-producing layer (`columnAction`) opaque while leaving the inner data
   (`degreeMatrix`) transparent. The type of `=` stopped being a singleton, but `idp` still
   normalized (2.4s).

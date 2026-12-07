@@ -247,6 +247,16 @@ The eval lemma is a `\lemma` when the equation is a proposition. That holds for 
 elements of a set. Otherwise use `\sfunc` (see 4.4). When the unfolded body is an `\elim`, `\peval`
 needs the eliminated argument to be a variable, per **arend-quirks**.
 
+**Proof arguments under a record-valued `\func`.** Proof irrelevance does not shortcut a comparison
+of `(f a pr).field x` with `(f a pr').field x` when `f` is a `\func` returning a `\new` record (a map
+of spectra or a structured map built from a proof `pr`). The field call reduces first, and the bodies
+are compared structurally, which is far more expensive at concrete indices. In one case the bare
+proofs compared in 15ms, while the same comparison under a map's field call took 3.6s at a variable
+index and minutes at a concrete one. Wrap `f` in an `\sfunc` at the use site. Its field calls are
+then stuck, and the proof arguments are compared irrelevantly. State the uniform lemma over
+variables in terms of the wrapper. Convert at the two ends with `transport` along `\peval`. In that
+case this cut a 7.5min instance to 0.1s.
+
 ### 4.2 Name repeated composites
 
 If the same composite term appears on both sides of many equations, wrap it in a `\func` with its
